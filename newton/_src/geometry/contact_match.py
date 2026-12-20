@@ -82,7 +82,7 @@ The optional contact report adds one ``int32`` flag per contact.
 Per-frame call order (inside :class:`~newton.CollisionPipeline`)::
 
     sorter.sort_full(...)
-    matcher.match(...)  # on the sorted stream; indices name final rows
+    matcher.match(...)  # on the sorted stream; indices name final rows; assigns slots
     matcher.replay_matched(...)  # sticky-only; overwrite matched rows
     matcher.build_report(...)  # optional; must precede save_sorted_state
     matcher.save_sorted_state(...)  # after sorting, replay, and report
@@ -405,6 +405,87 @@ def _resolve_claims_kernel(
 
 
 # ------------------------------------------------------------------
+# Contact slots
+# ------------------------------------------------------------------
+#
+# A slot names one contact for as long as matching keeps it: matched rows
+# inherit the slot of the previous row they matched, and every other row takes
+# a slot no inherited row holds, with that slot's next version. A slot is
+# reused once its contact ends; the version tells its contacts apart. Free
+# slots go to new rows in sorted-row order, so assignment is as deterministic
+# as the match itself.
+
+
+@wp.kernel(enable_backward=False)
+def _inherit_contact_slots_kernel(
+    match_index: wp.array[wp.int32],
+    contact_count: wp.array[wp.int32],
+    prev_slot: wp.array[wp.int32],
+    prev_version: wp.array[wp.int32],
+    slot_namespace: int,
+    contact_pass: wp.array[wp.int32],
+    slot_frame: wp.array[wp.int32],
+    slot_held: wp.array[wp.int32],
+    row_unslotted: wp.array[wp.int32],
+    slot: wp.array[wp.int32],
+    version: wp.array[wp.int32],
+):
+    row = wp.tid()
+    if row == 0:
+        contact_pass[0] = contact_pass[0] + 1
+        slot_frame[0] = slot_namespace
+        slot_frame[1] = contact_pass[0]
+    row_unslotted[row] = 0
+    if row >= contact_count[0]:
+        slot[row] = -1
+        return
+    previous = match_index[row]
+    if previous < 0:
+        row_unslotted[row] = 1
+        return
+    inherited = prev_slot[previous]
+    slot[row] = inherited
+    version[row] = prev_version[previous]
+    slot_held[inherited] = 1
+
+
+@wp.kernel(enable_backward=False)
+def _mark_free_contact_slots_kernel(slot_held: wp.array[wp.int32], slot_free: wp.array[wp.int32]):
+    s = wp.tid()
+    slot_free[s] = 1 - slot_held[s]
+
+
+@wp.kernel(enable_backward=False)
+def _list_free_contact_slots_kernel(
+    slot_free: wp.array[wp.int32],
+    free_rank: wp.array[wp.int32],
+    free_slots: wp.array[wp.int32],
+):
+    s = wp.tid()
+    if slot_free[s] != 0:
+        free_slots[free_rank[s]] = s
+
+
+@wp.kernel(enable_backward=False)
+def _assign_free_contact_slots_kernel(
+    row_unslotted: wp.array[wp.int32],
+    unslotted_rank: wp.array[wp.int32],
+    free_slots: wp.array[wp.int32],
+    slot_version: wp.array[wp.int32],
+    slot: wp.array[wp.int32],
+    version: wp.array[wp.int32],
+):
+    row = wp.tid()
+    if row_unslotted[row] == 0:
+        return
+    assigned = free_slots[unslotted_rank[row]]
+    next_version = slot_version[assigned] + 1
+    slot_version[assigned] = next_version
+    slot[row] = assigned
+    version[row] = next_version
+
+
+# ------------------------------------------------------------------
 # Save sorted state kernel
 # ------------------------------------------------------------------
 
@@ -431,6 +512,8 @@ class _SaveStateData:
     src_shape1: wp.array[wp.int32]
     src_normal: wp.array[wp.vec3]
     src_count: wp.array[wp.int32]
+    src_slot: wp.array[wp.int32]
+    src_version: wp.array[wp.int32]
     src_generation: wp.array[wp.int32]
     recovery: MeshRecoveryData
     buffer_id: int
@@ -453,6 +536,8 @@ class _SaveStateData:
     dst_prev_was_matched: wp.array[wp.int32]
     dst_count: wp.array[wp.int32]
     dst_frame: wp.array[wp.int32]
+    dst_slot: wp.array[wp.int32]
+    dst_version: wp.array[wp.int32]
 
     has_sticky: int
     has_report: int
@@ -501,6 +586,8 @@ def _save_sorted_state_kernel(data: _SaveStateData, reset_world_mask: wp.array[w
 
         data.dst_pos_world[i] = 0.5 * (p0w + p1w)
         data.dst_normal[i] = data.src_normal[i]
+        data.dst_slot[i] = data.src_slot[i]
+        data.dst_version[i] = data.src_version[i]
 
         if data.has_sticky != 0:
             data.dst_point0_body[i] = p0
@@ -709,6 +796,9 @@ class ContactMatcher:
         device: Device to allocate on.
     """
 
+    _last_namespace = 0
+    """Last slot namespace handed out; namespace 0 means no matcher."""
+
     def __init__(
         self,
         capacity: int,
@@ -756,6 +846,27 @@ class ContactMatcher:
             # each active slot for the next frame; initialize the allocation for
             # the first frame before any state has been saved.
             self._prev_claim = wp.full(capacity, _CLAIM_SENTINEL, dtype=wp.int64)
+
+            # Contact slots: the slot and version of each saved row, every slot's last
+            # version (kept across resets so a reused slot never repeats one), and
+            # per-pass allocation scratch.
+            ContactMatcher._last_namespace += 1
+            self._namespace = ContactMatcher._last_namespace
+            self._pass = wp.zeros(1, dtype=wp.int32)
+            self._prev_slot = wp.full(capacity, -1, dtype=wp.int32)
+            self._prev_version = wp.zeros(capacity, dtype=wp.int32)
+            self._slot_version = wp.zeros(capacity, dtype=wp.int32)
+            self._slot_held = wp.zeros(capacity, dtype=wp.int32)
+            self._slot_free = wp.zeros(capacity, dtype=wp.int32)
+            self._free_rank = wp.zeros(capacity, dtype=wp.int32)
+            self._free_slots = wp.zeros(capacity, dtype=wp.int32)
+            self._row_unslotted = wp.zeros(capacity, dtype=wp.int32)
+            self._unslotted_rank = wp.zeros(capacity, dtype=wp.int32)
+            # Conditional CUDA graph bodies cannot allocate scan scratch.
+            self._scan_kwargs = {}
+            if wp.get_device().is_cuda and hasattr(wp.utils, "array_scan_temp_storage_size"):
+                size = wp.utils.array_scan_temp_storage_size(capacity, wp.int32, wp.get_device())
+                self._scan_kwargs["temp_storage"] = wp.empty(size, dtype=wp.uint8)
 
             # Contact report (optional).
             self._has_report = contact_report
@@ -867,6 +978,9 @@ class ContactMatcher:
         *,
         buffer_id: int,
         match_generation_out: wp.array[wp.int32],
+        slot_out: wp.array[wp.int32],
+        version_out: wp.array[wp.int32],
+        slot_frame_out: wp.array[wp.int32],
         device: Devicelike = None,
     ) -> None:
         """Match current sorted contacts against last frame's sorted contacts.
@@ -902,6 +1016,14 @@ class ContactMatcher:
                 contact generation of this buffer that ``match_index_out``
                 refers to, or ``-1`` when the previous frame was saved from
                 another buffer or never saved.
+            slot_out: Output int32 array receiving each row's contact slot: the
+                slot of the previous row it matched, else a slot no matched row
+                holds.
+            version_out: Output int32 array receiving each row's slot version,
+                inherited with the slot and advanced when a slot is reassigned.
+            slot_frame_out: Two-element int32 array receiving this matcher's
+                ``[namespace, collision pass]``; a row's slot and version name
+                the same contact in the next pass of the same namespace.
             device: Device to launch on.
         """
         data = _MatchData()
@@ -950,6 +1072,48 @@ class ContactMatcher:
             ],
             device=device,
         )
+        self._assign_slots(match_index_out, contact_count, slot_out, version_out, slot_frame_out, device)
+
+    def _assign_slots(
+        self,
+        match_index: wp.array[wp.int32],
+        contact_count: wp.array[wp.int32],
+        slot: wp.array[wp.int32],
+        version: wp.array[wp.int32],
+        slot_frame: wp.array[wp.int32],
+        device: Devicelike,
+    ) -> None:
+        self._slot_held.zero_()
+        wp.launch(
+            _inherit_contact_slots_kernel,
+            dim=self._capacity,
+            inputs=[match_index, contact_count, self._prev_slot, self._prev_version, self._namespace, self._pass],
+            outputs=[slot_frame, self._slot_held, self._row_unslotted, slot, version],
+            device=device,
+        )
+        wp.launch(
+            _mark_free_contact_slots_kernel,
+            dim=self._capacity,
+            inputs=[self._slot_held],
+            outputs=[self._slot_free],
+            device=device,
+        )
+        wp.utils.array_scan(self._slot_free, self._free_rank, inclusive=False, **self._scan_kwargs)
+        wp.utils.array_scan(self._row_unslotted, self._unslotted_rank, inclusive=False, **self._scan_kwargs)
+        wp.launch(
+            _list_free_contact_slots_kernel,
+            dim=self._capacity,
+            inputs=[self._slot_free, self._free_rank],
+            outputs=[self._free_slots],
+            device=device,
+        )
+        wp.launch(
+            _assign_free_contact_slots_kernel,
+            dim=self._capacity,
+            inputs=[self._row_unslotted, self._unslotted_rank, self._free_slots],
+            outputs=[self._slot_version, slot, version],
+            device=device,
+        )
 
     def save_sorted_state(
         self,
@@ -965,6 +1129,8 @@ class ContactMatcher:
         *,
         buffer_id: int,
         contact_generation: wp.array[wp.int32],
+        sorted_slot: wp.array[wp.int32],
+        sorted_version: wp.array[wp.int32],
         sorted_offset0: wp.array[wp.vec3] | None = None,
         sorted_offset1: wp.array[wp.vec3] | None = None,
         recovery: MeshRecoveryData | None = None,
@@ -995,6 +1161,8 @@ class ContactMatcher:
             shape_body: Shape-to-body index map.
             buffer_id: :meth:`buffer_id` of the buffer the contacts were written to.
             contact_generation: That buffer's single-element contact generation.
+            sorted_slot, sorted_version: The slots and versions :meth:`match`
+                assigned to the sorted rows.
             sorted_offset0, sorted_offset1: Required when sticky is enabled;
                 ignored otherwise.
             recovery: Recovery certificates for the current contact frame.
@@ -1008,6 +1176,8 @@ class ContactMatcher:
         data.src_shape1 = sorted_shape1
         data.src_normal = sorted_normal
         data.src_count = contact_count
+        data.src_slot = sorted_slot
+        data.src_version = sorted_version
         data.src_generation = contact_generation
         data.recovery = recovery or empty_mesh_recovery(sorted_keys.device.alias)
         data.buffer_id = int(buffer_id)
@@ -1018,6 +1188,8 @@ class ContactMatcher:
         data.dst_normal = self._prev_normal
         data.dst_count = self._prev_count
         data.dst_frame = self._prev_frame
+        data.dst_slot = self._prev_slot
+        data.dst_version = self._prev_version
         data.dst_claim = self._prev_claim
         data.dst_recovered = self._prev_recovered
 

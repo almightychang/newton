@@ -255,6 +255,7 @@ class RigidContactHistory:
     lambda_: wp.array[wp.vec3]
     lambda_angular: wp.array[wp.vec3]
     normal: wp.array[wp.vec3]
+    version: wp.array[wp.int32]
 
 
 CONTACT_HISTORY_NO_BUFFER = wp.constant(wp.int32(0))
@@ -264,30 +265,32 @@ CONTACT_HISTORY_NO_BUFFER = wp.constant(wp.int32(0))
 @wp.func
 def _contact_history_slot(
     i: int,
-    match_index: wp.array[wp.int32],
-    match_generation: wp.array[wp.int32],
-    contact_generation: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_version: wp.array[wp.int32],
+    slot_frame: wp.array[wp.int32],
     contact_buffer_id: int,
+    history: RigidContactHistory,
     history_frame: wp.array[wp.int32],
 ):
-    """Return the history row of contact ``i``, or -1 when it has none.
+    """Return the history slot of contact ``i``, or -1 when it has none.
 
-    ``history_frame`` holds ``[buffer id, contact generation]`` of the contact set
-    the history was snapshotted from. The same contact set (same buffer, unchanged
-    generation) restores each row from itself. Otherwise ``match_index`` applies only
-    when the buffer's last collision pass matched against that snapshotted set, as
-    :attr:`~newton.Contacts.rigid_contact_match_generation` reports; the indices of
-    any other pass refer to contacts this history never stored.
+    History is kept by contact slot. ``history_frame`` holds ``[buffer id, slot
+    namespace, collision pass]`` of the snapshotted contacts. Contact ``i`` restores
+    from its slot when its contacts come from the same buffer and matcher, in the
+    snapshotted pass or the next one, and the slot still holds its version.
     """
     # Buffer ids are positive, so an empty history (CONTACT_HISTORY_NO_BUFFER) never matches.
-    if history_frame[0] != contact_buffer_id:
+    if history_frame[0] != contact_buffer_id or history_frame[1] != slot_frame[0]:
         return -1
-    saved_generation = history_frame[1]
-    if contact_generation[0] == saved_generation:
-        return i
-    if match_generation[0] == saved_generation:
-        return match_index[i]
-    return -1
+    elapsed = slot_frame[1] - history_frame[2]
+    if elapsed != 0 and elapsed != 1:
+        return -1
+    slot = contact_slot[i]
+    if slot < 0 or slot >= history.version.shape[0]:
+        return -1
+    if history.version[slot] != contact_version[i]:
+        return -1
+    return slot
 
 
 @wp.func
@@ -4619,10 +4622,10 @@ def init_body_body_contacts_alm(
     shape_material_mu_rolling: wp.array[float],
     shape_material_friction_mode: wp.array[wp.int32],
     restore_compliant_tangent_warmstart: int,
-    # Pipeline-owned correspondence and VBD-owned cross-step state
-    match_index: wp.array[wp.int32],
-    match_generation: wp.array[wp.int32],
-    contact_generation: wp.array[wp.int32],
+    # Pipeline-owned contact identity and VBD-owned cross-step state
+    contact_slot: wp.array[wp.int32],
+    contact_version: wp.array[wp.int32],
+    slot_frame: wp.array[wp.int32],
     contact_buffer_id: int,
     history: RigidContactHistory,
     history_frame: wp.array[wp.int32],
@@ -4641,9 +4644,8 @@ def init_body_body_contacts_alm(
 ):
     """Warm-start body-body contact state from the snapshotted contact set.
 
-    Each row restores from the history row :func:`_contact_history_slot` names (its
-    own row on the same contact set, else its match index when the indices refer to
-    the snapshotted set) and starts cold otherwise.
+    Each row restores from the history slot :func:`_contact_history_slot` names and
+    starts cold otherwise.
 
     Always restore matched ``lambda_n``; with ``latest`` matching also
     restore cone-clamped ``lambda_t``. Sticky matching keeps tangent memory in
@@ -4680,7 +4682,9 @@ def init_body_body_contacts_alm(
     contact_material_kd[i] = avg_kd
     contact_material_mu[i] = wp.vec3(avg_mu, avg_mu_torsional, avg_mu_rolling)
 
-    slot = _contact_history_slot(i, match_index, match_generation, contact_generation, contact_buffer_id, history_frame)
+    slot = _contact_history_slot(
+        i, contact_slot, contact_version, slot_frame, contact_buffer_id, history, history_frame
+    )
     # Drop the saved match for reset-selected worlds so they cold-start instead
     # of warm-starting from pre-reset history.
     if slot >= 0 and contact_history_reset_pending:
@@ -4723,30 +4727,38 @@ def snapshot_body_body_contact_history(
     rigid_contact_normal: wp.array[wp.vec3],
     contact_lambda: wp.array[wp.vec3],
     contact_lambda_angular: wp.array[wp.vec3],
-    contact_generation: wp.array[wp.int32],
+    contact_slot: wp.array[wp.int32],
+    contact_version: wp.array[wp.int32],
+    slot_frame: wp.array[wp.int32],
     contact_buffer_id: int,
     # Persistent outputs, in RigidContactHistory order
     prev_lambda: wp.array[wp.vec3],
     prev_lambda_angular: wp.array[wp.vec3],
     prev_normal: wp.array[wp.vec3],
+    prev_version: wp.array[wp.int32],
     history_frame: wp.array[wp.int32],
 ):
-    """Snapshot post-iteration contact state by contact row.
+    """Snapshot post-iteration contact state by contact slot.
 
-    Also records ``[buffer id, contact generation]`` of the contact set in
+    Also records ``[buffer id, slot namespace, collision pass]`` of the contacts in
     ``history_frame`` on the device, so captured graphs replay it; restoring checks
-    that the match indices refer to this set (:func:`_contact_history_slot`).
+    it (:func:`_contact_history_slot`).
     """
     i = wp.tid()
     if i == 0:
         history_frame[0] = contact_buffer_id
-        history_frame[1] = contact_generation[0]
+        history_frame[1] = slot_frame[0]
+        history_frame[2] = slot_frame[1]
     if i >= rigid_contact_count[0]:
         return
+    slot = contact_slot[i]
+    if slot < 0 or slot >= prev_version.shape[0]:
+        return
 
-    prev_lambda[i] = contact_lambda[i]
-    prev_normal[i] = rigid_contact_normal[i]
-    prev_lambda_angular[i] = contact_lambda_angular[i]
+    prev_lambda[slot] = contact_lambda[i]
+    prev_normal[slot] = rigid_contact_normal[i]
+    prev_lambda_angular[slot] = contact_lambda_angular[i]
+    prev_version[slot] = contact_version[i]
 
 
 @wp.kernel

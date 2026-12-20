@@ -3648,6 +3648,51 @@ def _harvest_comoving_proxy_contact(
     return harvested[-1]
 
 
+def _vbd_box_stack_pose(device, rigid_contact_history: bool, coupled: bool) -> np.ndarray:
+    builder = newton.ModelBuilder(gravity=(0.0, 0.0, -9.81))
+    builder.default_shape_cfg.ke = 1.0e6
+    builder.add_ground_plane()
+    for level in range(3):
+        body = builder.add_body(xform=wp.transform(wp.vec3(0.0, 0.0, 0.1 + 0.2 * level), wp.quat_identity()))
+        builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
+    builder.color()
+    model = builder.finalize(device=device)
+
+    def make_vbd(view):
+        return SolverVBD(view, iterations=2, rigid_contact_history=rigid_contact_history)
+
+    if coupled:
+        solver = SolverCoupled(model, entries=[SolverCoupled.Entry(name="stack", solver=make_vbd, bodies=range(3))])
+    else:
+        solver = make_vbd(model)
+    pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+    contacts = pipeline.contacts()
+    state_0, state_1 = model.state(), model.state()
+    for _ in range(30):
+        pipeline.collide(state_0, contacts)
+        solver.step(state_0, state_1, None, contacts, 1.0 / 600.0)
+        state_0, state_1 = state_1, state_0
+    return state_0.body_q.numpy()
+
+
+def test_coupled_vbd_restores_rigid_contact_history_across_passes(test, device):
+    """A coupled VBD entry warm-starts matched rigid contacts like a standalone VBD."""
+    standalone = _vbd_box_stack_pose(device, rigid_contact_history=True, coupled=False)
+    cold = _vbd_box_stack_pose(device, rigid_contact_history=False, coupled=False)
+    coupled = _vbd_box_stack_pose(device, rigid_contact_history=True, coupled=True)
+
+    test.assertGreater(np.abs(standalone - cold).max(), 1.0e-5)
+    np.testing.assert_allclose(coupled, standalone, atol=1.0e-6)
+
+
+add_function_test(
+    TestSolverCoupledBasic,
+    "test_coupled_vbd_restores_rigid_contact_history_across_passes",
+    test_coupled_vbd_restores_rigid_contact_history_across_passes,
+    devices=get_test_devices(),
+)
+
+
 class TestSolverVBDCouplingHooks(unittest.TestCase):
     """VBD-specific coupling hook behavior."""
 

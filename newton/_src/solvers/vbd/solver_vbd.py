@@ -754,18 +754,18 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
 
                 .. deprecated:: 1.9
             rigid_contact_history: Whether to persist body-body numeric contact state
-                across steps using ``Contacts.rigid_contact_match_index``. Matched rows
+                across steps for contacts the collision pipeline matches. Matched rows
                 restore their normal multiplier. With latest
                 matching it also restores projected tangential multipliers as a
                 numerical warm start; with sticky matching, tangential memory is
                 represented by the collision pipeline's replayed material anchor.
                 Matched contacts also restore projected angular-friction multipliers.
-                History is restored only from the contact set
+                History is restored only from the contacts
                 the previous step solved: a step on the same contacts (no collision
-                pass in between) restores each contact from itself, and the match
-                indices are used only when
-                ``Contacts.rigid_contact_match_generation`` reports that they refer
-                to that set. Contacts start cold after a collision pass into another
+                pass in between) restores each contact from itself, and the next
+                pass restores each matched contact, also after a copy that renumbers
+                contacts, such as a :class:`~newton.solvers.experimental.coupled.SolverCoupled`
+                entry's. Contacts start cold after a collision pass into another
                 buffer, two passes between steps, or with another buffer. Contact
                 geometry remains owned by the collision pipeline. Requires ``CollisionPipeline(contact_matching="latest")`` or ``"sticky"``.
                 Ignored when ``integrate_with_external_rigid_solver=True`` or
@@ -1583,9 +1583,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
             self._prev_contact_lambda = None
             self._prev_contact_lambda_angular = None
             self._prev_contact_normal = None
-            # ``[buffer id, contact generation]`` of the snapshotted contact set, on the
-            # device so captured graphs replay it. Generations count collision passes
-            # per buffer, so each buffer gets its own positive id.
+            self._prev_contact_version = None
+            # ``[buffer id, slot namespace, collision pass]`` of the snapshotted contacts,
+            # on the device so captured graphs replay it. Each buffer gets its own
+            # positive id.
             self._prev_contact_frame = None
             self._contact_history_buffer_ids: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
             self._last_contact_history_buffer_id = 0  # CONTACT_HISTORY_NO_BUFFER; real ids start at 1
@@ -2172,8 +2173,10 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         self._prev_contact_lambda = wp.zeros(cap, dtype=wp.vec3, device=self.device)
         self._prev_contact_lambda_angular = wp.zeros(cap, dtype=wp.vec3, device=self.device)
         self._prev_contact_normal = wp.zeros(cap, dtype=wp.vec3, device=self.device)
+        # Slot versions start at 1, so fresh history matches no contact.
+        self._prev_contact_version = wp.zeros(cap, dtype=wp.int32, device=self.device)
         # Fresh history holds no contact set, so every contact starts cold.
-        self._prev_contact_frame = wp.full(2, CONTACT_HISTORY_NO_BUFFER, dtype=wp.int32, device=self.device)
+        self._prev_contact_frame = wp.full(3, CONTACT_HISTORY_NO_BUFFER, dtype=wp.int32, device=self.device)
 
     def _contact_history_buffer_id(self, contacts: Contacts) -> int:
         """Return the positive id rigid contact history uses for a contact buffer.
@@ -3461,6 +3464,8 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
         """Snapshot solved contact state for persistent or in-step matched restoration."""
         if (not self.rigid_contact_history and not force) or contacts is None:
             return
+        if contacts._rigid_contact_slot is None:
+            return
 
         if not self._integrates_rigid_bodies:
             return
@@ -3483,13 +3488,16 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                 contacts.rigid_contact_normal,
                 self.body_body_contact_lambda,
                 self.body_body_contact_lambda_angular,
-                contacts.contact_generation,
+                contacts._rigid_contact_slot,
+                contacts._rigid_contact_version,
+                contacts._rigid_contact_slot_frame,
                 self._contact_history_buffer_id(contacts),
             ],
             outputs=[
                 self._prev_contact_lambda,
                 self._prev_contact_lambda_angular,
                 self._prev_contact_normal,
+                self._prev_contact_version,
                 self._prev_contact_frame,
             ],
             device=self.device,
@@ -4055,6 +4063,7 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                     history.lambda_ = self._prev_contact_lambda
                     history.lambda_angular = self._prev_contact_lambda_angular
                     history.normal = self._prev_contact_normal
+                    history.version = self._prev_contact_version
                     restore_compliant_tangent_warmstart = int(contacts.contact_matching_mode == "latest")
 
                     wp.launch(
@@ -4072,9 +4081,9 @@ class SolverVBD(TendonStateMixin, SolverBase, CouplingInterface):
                             model.shape_material_mu_rolling,
                             model.shape_material_friction_mode,
                             restore_compliant_tangent_warmstart,
-                            contacts.rigid_contact_match_index,
-                            contacts.rigid_contact_match_generation,
-                            contacts.contact_generation,
+                            contacts._rigid_contact_slot,
+                            contacts._rigid_contact_version,
+                            contacts._rigid_contact_slot_frame,
                             self._contact_history_buffer_id(contacts),
                             history,
                             self._prev_contact_frame,

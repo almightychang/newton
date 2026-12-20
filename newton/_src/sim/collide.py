@@ -4099,6 +4099,9 @@ class CollisionPipeline:
                 match_index_out=contacts.rigid_contact_match_index,
                 buffer_id=self._contact_matcher.buffer_id(contacts),
                 match_generation_out=contacts.rigid_contact_match_generation,
+                slot_out=contacts._rigid_contact_slot,
+                version_out=contacts._rigid_contact_version,
+                slot_frame_out=contacts._rigid_contact_slot_frame,
                 device=self.device,
             )
         elif contacts.rigid_contact_match_index is not None:
@@ -4106,6 +4109,8 @@ class CollisionPipeline:
             # does not match; do not leave a previous producer's indices behind.
             contacts.rigid_contact_match_index.fill_(-1)
             contacts.rigid_contact_match_generation.fill_(GENERATION_SENTINEL)
+            contacts._rigid_contact_slot.fill_(-1)
+            contacts._rigid_contact_slot_frame.zero_()
 
         # Sticky mode: overwrite matched rows with the saved previous-frame
         # contact geometry.  Must run after matching (so match_index points at
@@ -4199,6 +4204,8 @@ class CollisionPipeline:
                 shape_body=model.shape_body,
                 buffer_id=self._contact_matcher.buffer_id(contacts),
                 contact_generation=contacts.contact_generation,
+                sorted_slot=contacts._rigid_contact_slot,
+                sorted_version=contacts._rigid_contact_version,
                 recovery=recovery,
                 device=self.device,
                 **sticky_offsets,

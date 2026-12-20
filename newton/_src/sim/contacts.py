@@ -278,9 +278,18 @@ class Contacts:
                 or the buffer was written without matching. Consumers that carry
                 per-contact state across frames can compare it with the generation they
                 saved. Shape (1,), dtype int32."""
+                # Contact slots: a slot and version name one contact across collision passes
+                # of the matcher in ``_rigid_contact_slot_frame`` ``[namespace, pass]``, and
+                # survive copies that renumber rows. Namespace 0 means no matcher wrote them.
+                self._rigid_contact_slot = wp.full(rigid_contact_max, -1, dtype=wp.int32)
+                self._rigid_contact_version = wp.zeros(rigid_contact_max, dtype=wp.int32)
+                self._rigid_contact_slot_frame = wp.zeros(2, dtype=wp.int32)
             else:
                 self.rigid_contact_match_index = None
                 self.rigid_contact_match_generation = None
+                self._rigid_contact_slot = None
+                self._rigid_contact_version = None
+                self._rigid_contact_slot_frame = None
 
             if contact_report:
                 self.rigid_contact_new_indices = wp.zeros(rigid_contact_max, dtype=wp.int32)
@@ -465,6 +474,8 @@ class Contacts:
             if self.rigid_contact_match_index is not None:
                 self.rigid_contact_match_index.fill_(-1)
                 self.rigid_contact_match_generation.fill_(GENERATION_SENTINEL)
+                self._rigid_contact_slot.fill_(-1)
+                self._rigid_contact_slot_frame.zero_()
 
             self.soft_contact_indices.view(wp.int32).fill_(-1)
             self.soft_contact_rigid_indices.view(wp.int32).fill_(-1)

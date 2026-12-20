@@ -3669,13 +3669,21 @@ class SolverCoupled(SolverBase, CouplingInterface):
                 )
             if contacts.rigid_contact_match_index is not None and filtered.rigid_contact_match_index is not None:
                 wp.launch(
-                    _copy_filtered_rigid_contact_match_index_kernel,
+                    _copy_filtered_rigid_contact_identity_kernel,
                     dim=contacts.rigid_contact_max,
                     inputs=[
                         self._entry_rigid_contact_update[entry.name],
                         rigid_src_to_dst,
                         contacts.rigid_contact_match_index,
+                        contacts._rigid_contact_slot,
+                        contacts._rigid_contact_version,
+                        contacts._rigid_contact_slot_frame,
+                    ],
+                    outputs=[
                         filtered.rigid_contact_match_index,
+                        filtered._rigid_contact_slot,
+                        filtered._rigid_contact_version,
+                        filtered._rigid_contact_slot_frame,
                     ],
                     device=self.model.device,
                 )
@@ -4684,25 +4692,38 @@ def _copy_filtered_rigid_contact_properties_kernel(
 
 
 @wp.kernel(enable_backward=False)
-def _copy_filtered_rigid_contact_match_index_kernel(
+def _copy_filtered_rigid_contact_identity_kernel(
     update_filter: wp.array[wp.int32],
     src_to_dst: wp.array[wp.int32],
     src_match_index: wp.array[wp.int32],
+    src_slot: wp.array[wp.int32],
+    src_version: wp.array[wp.int32],
+    src_slot_frame: wp.array[wp.int32],
     dst_match_index: wp.array[wp.int32],
+    dst_slot: wp.array[wp.int32],
+    dst_version: wp.array[wp.int32],
+    dst_slot_frame: wp.array[wp.int32],
 ):
+    """Carry contact identity into the filtered rows.
+
+    Slots survive the renumbering as they are. Nonnegative match indices name rows of
+    the source buffer's previous pass, which the filtered buffer does not have, so
+    they are dropped.
+    """
     if update_filter[0] == 0:
         return
 
     src_id = wp.tid()
+    if src_id == 0:
+        dst_slot_frame[0] = src_slot_frame[0]
+        dst_slot_frame[1] = src_slot_frame[1]
     dst_id = src_to_dst[src_id]
     if dst_id < 0:
         return
 
-    match_id = src_match_index[src_id]
-    if match_id < 0:
-        dst_match_index[dst_id] = match_id
-    else:
-        dst_match_index[dst_id] = -1
+    dst_slot[dst_id] = src_slot[src_id]
+    dst_version[dst_id] = src_version[src_id]
+    dst_match_index[dst_id] = wp.min(src_match_index[src_id], -1)
 
 
 @wp.kernel(enable_backward=False)

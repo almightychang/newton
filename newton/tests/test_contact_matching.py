@@ -52,6 +52,15 @@ def _build_simple_scene(device):
     return model, state
 
 
+def _slot_outputs(count, device=None):
+    """Contact slot outputs of :meth:`ContactMatcher.match` for ``count`` rows."""
+    return {
+        "slot_out": wp.full(count, -1, dtype=wp.int32, device=device),
+        "version_out": wp.zeros(count, dtype=wp.int32, device=device),
+        "slot_frame_out": wp.zeros(2, dtype=wp.int32, device=device),
+    }
+
+
 def _collide_once(pipeline, state, contacts):
     """Clear and collide, returning the contact count on host."""
     contacts.clear()
@@ -497,6 +506,8 @@ def test_save_empty_history_with_more_worlds_than_capacity(test, device):
                 shape_body,
                 buffer_id=17,
                 contact_generation=generation,
+                sorted_slot=shapes,
+                sorted_version=shapes,
                 device=device,
             )
 
@@ -546,6 +557,8 @@ def test_save_resets_next_frame_report_flags(test, device):
             shape_body=model.shape_body,
             buffer_id=matcher.buffer_id(contacts),
             contact_generation=contacts.contact_generation,
+            sorted_slot=contacts._rigid_contact_slot,
+            sorted_version=contacts._rigid_contact_version,
             device=device,
         )
         np.testing.assert_array_equal(matcher._prev_was_matched.numpy()[:count], np.zeros(count, dtype=np.int32))
@@ -1067,6 +1080,7 @@ def test_pair_key_claim_ties_use_sorted_rows(test, device):
                 match_index_out=match_index,
                 buffer_id=1,
                 match_generation_out=wp.zeros(1, dtype=wp.int32, device=device),
+                **_slot_outputs(2, device),
                 device=device,
             )
             return match_index.numpy()
@@ -1238,6 +1252,7 @@ def test_sticky_drift_uses_body_witnesses(test, device):
             match_index_out=match_index,
             buffer_id=1,
             match_generation_out=wp.zeros(1, dtype=wp.int32, device=device),
+            **_slot_outputs(1, device),
             device=device,
         )
         return int(match_index.numpy()[0])
@@ -1360,6 +1375,8 @@ def test_sticky_rotating_body_far_from_origin(test, device):
             bodies,
             buffer_id=0,
             contact_generation=one,
+            sorted_slot=wp.full(1, -1, dtype=wp.int32),
+            sorted_version=wp.zeros(1, dtype=wp.int32),
             sorted_offset0=normal,
             sorted_offset1=normal,
             device=device,
@@ -1382,6 +1399,7 @@ def test_sticky_rotating_body_far_from_origin(test, device):
             match_index_out=result,
             buffer_id=1,
             match_generation_out=wp.zeros(1, dtype=wp.int32),
+            **_slot_outputs(1),
             device=device,
         )
         test.assertEqual(int(result.numpy()[0]), 0)
@@ -1664,6 +1682,70 @@ def test_sticky_disabled_no_sticky_buffers(test, device):
         test.assertIsNotNone(p_sticky._contact_matcher._prev_offset1)
 
 
+def _contact_identity(contacts):
+    count = int(contacts.rigid_contact_count.numpy()[0])
+    return (
+        contacts.rigid_contact_match_index.numpy()[:count].copy(),
+        contacts._rigid_contact_slot.numpy()[:count].copy(),
+        contacts._rigid_contact_version.numpy()[:count].copy(),
+        contacts._rigid_contact_slot_frame.numpy().copy(),
+    )
+
+
+def test_contact_slots_follow_matches(test, device):
+    """Matched contacts keep their slot and version; new contacts never reuse an earlier identity."""
+    with wp.ScopedDevice(device):
+        model, state = _build_multi_contact_scene(device)
+        lifted = model.state()
+        q = state.body_q.numpy().copy()
+        q[2, 2] += 1.0
+        lifted.body_q.assign(q)
+        pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+        contacts = pipeline.contacts()
+
+        frames = []
+        for frame_state in (state, lifted, state):
+            _collide_once(pipeline, frame_state, contacts)
+            frames.append(_contact_identity(contacts))
+
+        _, slot, version, slot_frame = frames[0]
+        test.assertEqual(len(np.unique(slot)), len(slot))
+        np.testing.assert_array_equal(version, 1)
+        test.assertGreater(slot_frame[0], 0)
+
+        for k in range(1, len(frames)):
+            _, prev_slot, prev_version, prev_frame = frames[k - 1]
+            match, slot, version, slot_frame = frames[k]
+            test.assertEqual(slot_frame[0], prev_frame[0])
+            test.assertEqual(slot_frame[1], prev_frame[1] + 1)
+            test.assertEqual(len(np.unique(slot)), len(slot))
+            matched = match >= 0
+            np.testing.assert_array_equal(slot[matched], prev_slot[match[matched]])
+            np.testing.assert_array_equal(version[matched], prev_version[match[matched]])
+            earlier = {(s, v) for _, s_, v_, _ in frames[:k] for s, v in zip(s_, v_, strict=True)}
+            test.assertFalse(earlier & set(zip(slot[~matched], version[~matched], strict=True)))
+        # Lifting the box broke its contacts and lowering it created new ones.
+        test.assertFalse(np.all(frames[2][0] >= 0))
+
+
+def test_contact_slots_renew_after_reset(test, device):
+    """A matcher reset gives every contact a new identity."""
+    with wp.ScopedDevice(device):
+        model, state = _build_multi_contact_scene(device)
+        pipeline = newton.CollisionPipeline(model, contact_matching="latest")
+        contacts = pipeline.contacts()
+        _collide_once(pipeline, state, contacts)
+        _, slot, version, _ = _contact_identity(contacts)
+        pipeline.reset_contact_matching()
+        _collide_once(pipeline, state, contacts)
+        match, new_slot, new_version, _ = _contact_identity(contacts)
+
+        np.testing.assert_array_equal(match, MATCH_NOT_FOUND)
+        test.assertFalse(
+            set(zip(slot, version, strict=True)) & set(zip(new_slot, new_version, strict=True)),
+        )
+
+
 # ---------------------------------------------------------------------------
 # Register tests
 # ---------------------------------------------------------------------------
@@ -1673,6 +1755,12 @@ cuda_devices = get_cuda_test_devices()
 
 add_function_test(
     TestContactMatching, "test_first_frame_all_not_found", test_first_frame_all_not_found, devices=devices
+)
+add_function_test(
+    TestContactMatching, "test_contact_slots_follow_matches", test_contact_slots_follow_matches, devices=devices
+)
+add_function_test(
+    TestContactMatching, "test_contact_slots_renew_after_reset", test_contact_slots_renew_after_reset, devices=devices
 )
 add_function_test(
     TestContactMatching, "test_stable_scene_identity_match", test_stable_scene_identity_match, devices=devices

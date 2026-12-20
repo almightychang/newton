@@ -2053,16 +2053,15 @@ def _rigid_contact_structural_support_conditions_tangent_rho(test, device):
 
 
 def _history_provenance_matched(device):
-    """Provenance inputs of a refresh whose match indices refer to the snapshotted set.
+    """Provenance inputs of the collision pass after the snapshotted one.
 
-    Returns ``(match_generation, contact_generation, buffer_id, history_frame)``:
-    buffer 1 was snapshotted at generation 4 and collided once since.
+    Returns ``(slot_frame, buffer_id, history_frame)``: buffer 1 was snapshotted
+    at pass 4 of slot namespace 1 and collided once since.
     """
     return (
-        wp.array([4], dtype=wp.int32, device=device),
-        wp.array([5], dtype=wp.int32, device=device),
+        wp.array([1, 5], dtype=wp.int32, device=device),
         1,
-        wp.array([1, 4], dtype=wp.int32, device=device),
+        wp.array([1, 1, 4], dtype=wp.int32, device=device),
     )
 
 
@@ -2079,13 +2078,16 @@ def _rigid_contact_history_restore_from_match_index(test, device):
         shape_mu = wp.array([0.25, 1.0], dtype=float, device=device)
         shape_mu_torsional = wp.array([0.01, 0.04], dtype=float, device=device)
         shape_mu_rolling = wp.array([1.0e-4, 9.0e-4], dtype=float, device=device)
-        match_index = wp.array([2, -1, 0, -2], dtype=wp.int32, device=device)
+        # Row 1 holds a reassigned slot (newer version) and row 3 none.
+        contact_slot = wp.array([2, 1, 0, -1], dtype=wp.int32, device=device)
+        contact_version = wp.array([1, 2, 1, 0], dtype=wp.int32, device=device)
 
         matched_gen = _history_provenance_matched(device)
         history = RigidContactHistory()
         history.lambda_ = wp.array([[0.5, 0.0, 1.0], [4.0, 5.0, 6.0], [0.0, 0.0, 7.0]], dtype=wp.vec3, device=device)
         history.lambda_angular = wp.array([[1.0, 2.0, 3.0]] * 3, dtype=wp.vec3, device=device)
         history.normal = wp.array([[0.0, 0.0, 1.0]] * 3, dtype=wp.vec3, device=device)
+        history.version = wp.ones(3, dtype=wp.int32, device=device)
 
         lam = wp.zeros(4, dtype=wp.vec3, device=device)
         lam_angular = wp.zeros(4, dtype=wp.vec3, device=device)
@@ -2108,10 +2110,11 @@ def _rigid_contact_history_restore_from_match_index(test, device):
                 shape_mu_rolling,
                 wp.array([int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device),
                 1,
-                match_index,
-                *matched_gen[:3],
+                contact_slot,
+                contact_version,
+                *matched_gen[:2],
                 history,
-                matched_gen[3],
+                matched_gen[2],
                 None,
                 None,
                 None,
@@ -2155,13 +2158,15 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
             shape0 = wp.array([0], dtype=int, device=device)
             shape1 = wp.array([1], dtype=int, device=device)
             normal = wp.array([wp.vec3(0.0, 1.0, 0.0)], dtype=wp.vec3, device=device)
-            match_index = wp.array([0], dtype=wp.int32, device=device)
+            contact_slot = wp.array([0], dtype=wp.int32, device=device)
+            contact_version = wp.array([1], dtype=wp.int32, device=device)
 
             matched_gen = _history_provenance_matched(device)
             history = RigidContactHistory()
             history.lambda_ = wp.array(hist_lambda, dtype=wp.vec3, device=device)
             history.lambda_angular = wp.array([[3.0, 4.0, 5.0]], dtype=wp.vec3, device=device)
             history.normal = wp.array([wp.vec3(0.0, 0.0, 1.0)], dtype=wp.vec3, device=device)
+            history.version = wp.ones(1, dtype=wp.int32, device=device)
 
             contact_lambda = wp.zeros(1, dtype=wp.vec3, device=device)
             contact_lambda_angular = wp.zeros(1, dtype=wp.vec3, device=device)
@@ -2186,10 +2191,11 @@ def _rigid_contact_history_compliant_alm_friction_warmstart(test, device):
                         [int(newton.ShapeFrictionMode.SLIDING_TORSIONAL_ROLLING)] * 2, dtype=wp.int32, device=device
                     ),
                     latest,
-                    match_index,
-                    *matched_gen[:3],
+                    contact_slot,
+                    contact_version,
+                    *matched_gen[:2],
                     history,
-                    matched_gen[3],
+                    matched_gen[2],
                     None,
                     None,
                     None,
@@ -2429,13 +2435,14 @@ def _rigid_contact_reset_ownership(test, device):
     with wp.ScopedDevice(device):
         # Row 0 owns world 0 through endpoint-0's attached body (its shape is
         # global); row 1 owns world 0 through endpoint-1's direct shape world;
-        # row 2 owns unselected world 1. match_index is a nonidentity permutation.
+        # row 2 owns unselected world 1. The contact slots are a nonidentity permutation.
         shape_world = wp.array([-1, -1, 1, 0], dtype=wp.int32, device=device)
         shape_body = wp.array([0, -1, 1, -1], dtype=wp.int32, device=device)
         body_world = wp.array([0, 1], dtype=wp.int32, device=device)
         shape0 = wp.array([0, 1, 2], dtype=int, device=device)
         shape1 = wp.array([1, 3, 1], dtype=int, device=device)
-        match_index = wp.array([2, 0, 1], dtype=wp.int32, device=device)
+        contact_slot = wp.array([2, 0, 1], dtype=wp.int32, device=device)
+        contact_version = wp.ones(3, dtype=wp.int32, device=device)
         reset_pending = wp.ones(1, dtype=wp.int32, device=device)
         reset_mask = wp.array([True, False, False], dtype=wp.bool, device=device)
 
@@ -2448,6 +2455,7 @@ def _rigid_contact_reset_ownership(test, device):
         history.lambda_ = wp.array([[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=wp.vec3, device=device)
         history.lambda_angular = wp.zeros(3, dtype=wp.vec3, device=device)
         history.normal = wp.array([[0.0, 0.0, 1.0]] * 3, dtype=wp.vec3, device=device)
+        history.version = wp.ones(3, dtype=wp.int32, device=device)
 
         contact_lambda = wp.zeros(3, dtype=wp.vec3, device=device)
         contact_lambda_angular = wp.zeros(3, dtype=wp.vec3, device=device)
@@ -2472,10 +2480,11 @@ def _rigid_contact_reset_ownership(test, device):
                 wp.zeros(4, dtype=float, device=device),
                 None,
                 1,
-                match_index,
-                *matched_gen[:3],
+                contact_slot,
+                contact_version,
+                *matched_gen[:2],
                 history,
-                matched_gen[3],
+                matched_gen[2],
                 reset_pending,
                 reset_mask,
                 shape_world,
@@ -2500,8 +2509,8 @@ def _rigid_contact_reset_ownership(test, device):
         # Row 2 owns unselected world 1 and warm-restores its saved slot (1):
         # the dual comes from history through the nonidentity slot.
         np.testing.assert_allclose(lam[2], [4.0, 5.0, 6.0])
-        # The kernel must not mutate the pipeline-owned correspondence.
-        np.testing.assert_array_equal(match_index.numpy(), [2, 0, 1])
+        # The kernel must not mutate the pipeline-owned identity.
+        np.testing.assert_array_equal(contact_slot.numpy(), [2, 0, 1])
 
 
 def _joint_angular_dual_projects_free_axis_lambda(test, device):
@@ -5101,7 +5110,7 @@ def _rigid_contact_reset_lifecycle(test, device):
         return n, rw
 
     def seed_saved_dual(selected_mag, unselected_mag):
-        # Address the saved dual by each row's match slot (not row index) so the
+        # Address the saved dual by each row's contact slot (not row index) so the
         # proof does not assume identity matching. Require the slots to be a valid,
         # unique, in-range set so a selected row's later zero can only come from
         # reset invalidation and never from an already-unmatched row. Seed lambda as
@@ -5109,7 +5118,7 @@ def _rigid_contact_reset_lifecycle(test, device):
         # is an exact identity rotation.
         n, rw = row_worlds()
         capacity = solver._prev_contact_lambda.shape[0]
-        slots = contacts.rigid_contact_match_index.numpy()[:n].astype(np.int64)
+        slots = contacts._rigid_contact_slot.numpy()[:n].astype(np.int64)
         test.assertTrue(np.all(slots >= 0))
         test.assertTrue(np.all(slots < capacity))
         test.assertEqual(len(np.unique(slots)), n)
@@ -5430,7 +5439,7 @@ def _rigid_reset_cable_history(test, device):
 
 
 def _rigid_contact_history_snapshot_copies_active_rows(test, device):
-    """Snapshot writes solved state by active contact row and leaves inactive rows untouched."""
+    """Snapshot writes solved state of active rows to their contact slots and leaves other slots untouched."""
     with wp.ScopedDevice(device):
         contact_count = wp.array([2], dtype=int, device=device)
         normal = wp.array([[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]], dtype=wp.vec3, device=device)
@@ -5440,28 +5449,41 @@ def _rigid_contact_history_snapshot_copies_active_rows(test, device):
         prev_lambda = wp.zeros(3, dtype=wp.vec3, device=device)
         prev_lambda_angular = wp.zeros(3, dtype=wp.vec3, device=device)
         prev_normal = wp.zeros(3, dtype=wp.vec3, device=device)
-        history_frame = wp.zeros(2, dtype=wp.int32, device=device)
+        prev_version = wp.zeros(3, dtype=wp.int32, device=device)
+        history_frame = wp.zeros(3, dtype=wp.int32, device=device)
 
         wp.launch(
             snapshot_body_body_contact_history,
             dim=3,
-            inputs=[contact_count, normal, lam, lam_angular, wp.array([7], dtype=wp.int32, device=device), 3],
+            inputs=[
+                contact_count,
+                normal,
+                lam,
+                lam_angular,
+                wp.array([2, 0, 1], dtype=wp.int32, device=device),
+                wp.array([5, 6, 7], dtype=wp.int32, device=device),
+                wp.array([1, 7], dtype=wp.int32, device=device),
+                3,
+            ],
             outputs=[
                 prev_lambda,
                 prev_lambda_angular,
                 prev_normal,
+                prev_version,
                 history_frame,
             ],
             device=device,
         )
 
-        np.testing.assert_allclose(prev_lambda.numpy()[:2], lam.numpy()[:2])
-        np.testing.assert_allclose(prev_lambda_angular.numpy()[:2], lam_angular.numpy()[:2])
-        np.testing.assert_allclose(prev_normal.numpy()[:2], normal.numpy()[:2])
-        np.testing.assert_allclose(prev_lambda.numpy()[2], [0.0, 0.0, 0.0])
-        np.testing.assert_allclose(prev_lambda_angular.numpy()[2], [0.0, 0.0, 0.0])
-        # The snapshotted contact set: buffer id and its contact generation.
-        np.testing.assert_array_equal(history_frame.numpy(), [3, 7])
+        written = [1, 0]  # rows written to slots 0 and 2
+        np.testing.assert_allclose(prev_lambda.numpy()[[0, 2]], lam.numpy()[written])
+        np.testing.assert_allclose(prev_lambda_angular.numpy()[[0, 2]], lam_angular.numpy()[written])
+        np.testing.assert_allclose(prev_normal.numpy()[[0, 2]], normal.numpy()[written])
+        np.testing.assert_array_equal(prev_version.numpy(), [6, 0, 5])
+        np.testing.assert_allclose(prev_lambda.numpy()[1], [0.0, 0.0, 0.0])
+        np.testing.assert_allclose(prev_lambda_angular.numpy()[1], [0.0, 0.0, 0.0])
+        # The snapshotted contacts: buffer id, slot namespace, and collision pass.
+        np.testing.assert_array_equal(history_frame.numpy(), [3, 1, 7])
 
 
 def _capsule_axial_spin_dissipates_via_friction(test, device):
@@ -7178,27 +7200,30 @@ def _rigid_constraint_adjacency(test, device):
 
 
 def _rigid_contact_history_restore_checks_provenance(test, device):
-    """History rows are restored only from the contact set the history was snapshotted from."""
+    """History slots are restored only from the snapshotted pass or the next one of the same matcher."""
     del test
-    # Contacts 0 and 1 swapped rows since the snapshot; history row r holds lambda_n = 10 * (r + 1).
+    # Rows 0 and 1 hold slots 1 and 0; history slot s holds lambda_n = 10 * (s + 1).
     hist_lambda = [[0.0, 0.0, 10.0], [0.0, 0.0, 20.0]]
     swapped = [[0.0, 0.0, 20.0], [0.0, 0.0, 10.0]]
     cold = [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]
+    snapshot = [1, 1, 4]  # buffer 1, slot namespace 1, pass 4
     cases = (
-        # (match_generation, contact_generation, buffer_id, history_frame, expected lambda)
-        ("indices refer to the snapshot", 4, 5, 1, [1, 4], swapped),
-        ("same contact set", -1, 4, 1, [1, 4], hist_lambda),
-        ("indices refer to another pass", 5, 6, 1, [1, 4], cold),
-        ("indices refer to another buffer", -1, 5, 1, [1, 4], cold),
-        ("history of another buffer", 4, 5, 2, [1, 4], cold),
-        ("empty history", 4, 5, 1, [0, 4], cold),
+        # (slot_frame, contact versions, buffer_id, history_frame, expected lambda)
+        ("next pass", [1, 5], [1, 1], 1, snapshot, swapped),
+        ("same pass", [1, 4], [1, 1], 1, snapshot, swapped),
+        ("reassigned slots", [1, 5], [2, 2], 1, snapshot, cold),
+        ("two passes later", [1, 6], [1, 1], 1, snapshot, cold),
+        ("another matcher", [2, 5], [1, 1], 1, snapshot, cold),
+        ("history of another buffer", [1, 5], [1, 1], 2, snapshot, cold),
+        ("empty history", [1, 5], [1, 1], 1, [0, 0, 0], cold),
     )
     with wp.ScopedDevice(device):
-        for name, match_generation, contact_generation, buffer_id, frame, expected in cases:
+        for name, slot_frame, versions, buffer_id, frame, expected in cases:
             history = RigidContactHistory()
             history.lambda_ = wp.array(hist_lambda, dtype=wp.vec3, device=device)
             history.lambda_angular = wp.zeros(2, dtype=wp.vec3, device=device)
             history.normal = wp.array([[0.0, 0.0, 1.0]] * 2, dtype=wp.vec3, device=device)
+            history.version = wp.ones(2, dtype=wp.int32, device=device)
             lam = wp.zeros(2, dtype=wp.vec3, device=device)
             lam_angular = wp.zeros(2, dtype=wp.vec3, device=device)
             material = [wp.zeros(2, dtype=dtype, device=device) for dtype in (float, wp.vec3, float)]
@@ -7218,8 +7243,8 @@ def _rigid_contact_history_restore_checks_provenance(test, device):
                     None,
                     1,
                     wp.array([1, 0], dtype=wp.int32, device=device),
-                    wp.array([match_generation], dtype=wp.int32, device=device),
-                    wp.array([contact_generation], dtype=wp.int32, device=device),
+                    wp.array(versions, dtype=wp.int32, device=device),
+                    wp.array(slot_frame, dtype=wp.int32, device=device),
                     buffer_id,
                     history,
                     wp.array(frame, dtype=wp.int32, device=device),
